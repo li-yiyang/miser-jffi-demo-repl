@@ -1,0 +1,48 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SBCL and libffi
+        run: sudo apt-get update && sudo apt-get install -y sbcl libffi-dev
+      - uses: actions/checkout@v4
+        with:
+          repository: emscripten-core/emsdk
+          ref: 4.0.20
+          path: build/emsdk
+      - name: Install Emscripten
+        run: |
+          build/emsdk/emsdk install 4.0.20
+          build/emsdk/emsdk activate 4.0.20
+      - name: Build site
+        run: |
+          . build/emsdk/emsdk_env.sh
+          make
+      - name: Check editor on native Miser
+        run: make check-ed
+      - name: Publish gh-pages orphan branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd build/www
+          git init
+          git checkout --orphan gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Deploy ${GITHUB_SHA}"
+          git push --force \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            gh-pages
