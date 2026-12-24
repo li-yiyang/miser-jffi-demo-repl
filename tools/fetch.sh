@@ -1,7 +1,6 @@
 #!/bin/sh
 # Pinned sources for the editor only. Keep downloaded archives for rebuilds.
 set -eu
-miser=$(cd "${MISER_DIR:-build/miser}" && pwd)
 mkdir -p build/deps
 cd build/deps
 if command -v shasum >/dev/null 2>&1; then
@@ -39,7 +38,7 @@ fetch trivial-garbage https://codeload.github.com/trivial-garbage/trivial-garbag
 fetch incrementalist https://codeload.github.com/s-expressionists/incrementalist/tar.gz/60d23db9a518ca5a67c2ddfb1d5363ad2b3a96c5 7c8d7cd8b709d95c5fad359f7c231140d5f3f0a7906cb3845f88ee327ce9a6d0
 
 for lib in trivial-gray-streams trivial-garbage; do
-    patch -d "$lib"-*/ -p1 < "$miser/tests/bench/deps/$lib/miser.patch"
+    patch -d "$lib"-*/ -p1 < "../../tools/$lib.patch"
 done
 # Eclector only uses CLASS-SLOTS and SLOT-DEFINITION-NAME, both native.
 perl -pi -e 's/"closer-mop"//; s/closer-mop:/miser-mop:/g' \

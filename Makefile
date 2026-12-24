@@ -54,6 +54,7 @@ build/miser.mir: $(MISER_DIR)/.built $(MISER_DIR)/src/wasm/filesystem.lisp | bui
 		-l src/wasm/filesystem.lisp -e '(miser-exe:save-the-world "$(abspath $@)" :exit t :keep-source-locations t :keep-exe nil)'
 
 build/sources: tools/sources.lisp tools/fetch.sh tools/text.editing.patch tools/incrementalist.patch \
+               tools/trivial-gray-streams.patch tools/trivial-garbage.patch \
                $(MISER_DIR)/.git | build
 	MISER_DIR="$(abspath $(MISER_DIR))" sh tools/fetch.sh
 	$(SBCL) --script tools/sources.lisp > $@.tmp
