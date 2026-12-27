@@ -53,34 +53,28 @@ build/miser.mir: $(MISER_DIR)/.built $(MISER_DIR)/src/wasm/filesystem.lisp | bui
 	cd $(MISER_DIR) && ./build/miser-vm --control-stack-size 16 build/miser.mir \
 		-l src/wasm/filesystem.lisp -e '(miser-exe:save-the-world "$(abspath $@)" :exit t :keep-source-locations t :keep-exe nil)'
 
-build/sources: tools/sources.lisp tools/fetch.sh tools/text.editing.patch tools/incrementalist.patch \
-               tools/trivial-gray-streams.patch tools/trivial-garbage.patch \
-               $(MISER_DIR)/.git | build
+build/sources: tools/sources.lisp tools/fetch.sh tools/text.editing.patch \
+               tools/trivial-gray-streams.patch tools/miser-garbage.lisp \
+               tools/closer-mop.asd tools/closer-mop.lisp \
+               tools/spell.lisp tools/spell-english.lisp $(MISER_DIR)/.git | build
 	MISER_DIR="$(abspath $(MISER_DIR))" sh tools/fetch.sh
 	$(SBCL) --script tools/sources.lisp > $@.tmp
 	mv $@.tmp $@
 
-build/repl.tape: src/repl.lisp $(MISER_DIR)/.built | build
-	$(WASM_VM) $(MISER_DIR)/tools/build-module.lisp "$(abspath $@)" src/repl.lisp
+build/repl.tape: src/repl.lisp src/xterm.lisp $(MISER_DIR)/.built | build
+	$(WASM_VM) $(MISER_DIR)/tools/build-module.lisp "$(abspath $@)" \
+		src/repl.lisp src/xterm.lisp
 
-# Keep dependency builds cached while editing the frontend. No build-host
-# paths in the library code, and no ASDF or extra requests on first use.
-build/core.tape: build/sources $(MISER_DIR)/.built Makefile
-	xargs -n 4096 $(MISER_VM) -e '(setf miser-ext:*source-tracking-policy* nil)' \
-		$(MISER_DIR)/tools/build-module.lisp "$(abspath $@)" < "$(abspath build/sources)"
-
-build/ip.tape: build/core.tape tools/spell.lisp $(MISER_DIR)/.built
-	xargs -n 4096 $(MISER_VM) -l "$(abspath build/core.tape)" \
-		-e '(setf miser-ext:*source-tracking-policy* nil)' \
-		$(MISER_DIR)/tools/build-module.lisp "$(abspath $@)" < "$(abspath build/lisp-sources)"
-
-EDITOR := src/ed/gui.lisp src/ed/ed.lisp src/ed/syntax.lisp src/ed/completion.lisp \
-          src/ed/commands.lisp src/ed/xterm.lisp
-build/ed.tape: $(EDITOR) build/ip.tape build/repl.tape $(MISER_DIR)/.built
-	$(WASM_VM) -l "$(abspath build/repl.tape)" -l "$(abspath build/core.tape)" \
-		-l "$(abspath build/ip.tape)" $(MISER_DIR)/tools/build-module.lisp \
-		"$(abspath build/frontend.tape)" $(EDITOR)
-	$(MISER_VM) -e '(miser-ext:concatenate-tapes "$(abspath $@)" (list "$(abspath build/core.tape)" "$(abspath build/ip.tape)" "$(abspath build/frontend.tape)") :if-exists :supersede)'
+# The editor tape contains the unmodified upstream Second-Climacs terminal
+# frontend plus the demo's adapter and Miser compatibility shim. Loading the
+# tape must happen after the REPL tape (for the REPL/XTERM packages).
+build/ed.tape: src/ed.lisp src/miser-compat.lisp build/sources build/repl.tape $(MISER_DIR)/.built | build
+	{ cat "$(abspath build/sources)"; printf '%s\n' "$(abspath src/ed.lisp)"; } | \
+		xargs -n 4096 $(WASM_VM) -l "$(abspath build/repl.tape)" \
+			-l "$(MISER_DIR)/build/modules/miser-term.tape" \
+			-e '(setf miser-ext:*source-tracking-policy* nil)' \
+			$(MISER_DIR)/tools/build-module.lisp "$(abspath $@)" \
+			"$(abspath src/miser-compat.lisp)"
 
 assets: build/miser.mir build/ed.tape index.html $(MISER_DIR)/.built
 	rm -rf $(WWW)
@@ -98,8 +92,9 @@ assets: build/miser.mir build/ed.tape index.html $(MISER_DIR)/.built
 	touch $(WWW)/.nojekyll
 
 check-ed: build/ed.tape
-	$(WASM_VM) -l "$(abspath build/repl.tape)" -l "$(abspath build/ed.tape)" \
-		-l tests/check-ed.lisp
+	$(WASM_VM) -l "$(abspath build/repl.tape)" \
+		-l "$(MISER_DIR)/build/modules/miser-term.tape" \
+		-l "$(abspath build/ed.tape)" -l tests/check-ed.lisp
 
 clean:
 	rm -rf build

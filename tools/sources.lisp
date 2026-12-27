@@ -1,13 +1,19 @@
 ;;; Host ASDF orders sources; only compiled Miser tapes go to the browser.
 (require :asdf)
 (asdf:initialize-source-registry
- `(:source-registry (:tree ,(truename "build/deps/")) :ignore-inherited-configuration))
+ `(:source-registry
+   (:tree ,(truename "tools/"))
+   (:tree ,(truename "build/deps/"))
+   :ignore-inherited-configuration))
 
 (defun sources (system)
   (loop for (op . file) in (asdf/plan:plan-actions
                             (asdf/plan:make-plan nil 'asdf:load-op system))
-        when (and (typep op 'asdf:load-op) (typep file 'asdf:cl-source-file))
-          collect (namestring (asdf:component-pathname file))))
+        for path = (and (typep op 'asdf:load-op)
+                        (typep file 'asdf:cl-source-file)
+                        (namestring (asdf:component-pathname file)))
+        when (and path (not (equal (file-namestring path) "sbcl-impl.lisp")))
+          collect path))
 
 ;; Spell's SIMPLE lookup only needs membership. Store all spellings in
 ;; sorted, fixed-width groups instead of dumping a trie of CLOS instances.
@@ -29,14 +35,23 @@
     (format out ") ~S)~%" (uiop:read-file-string
                           (asdf:system-relative-pathname "spell" "english.LICENSE")))))
 
-(let ((core (remove-duplicates (append (sources "second-climacs-base")
-                                       (sources "second-climacs-command"))
-                               :test #'equal :from-end t)))
-  (format t "~{~S~%~}" core)
-  (with-open-file (out "build/lisp-sources" :direction :output :if-exists :supersede)
-    (dolist (path (sources "incrementalist"))
-      (unless (member path core :test #'equal)
-        (when (equal path (namestring (asdf:system-relative-pathname "spell" "english.lisp")))
-          (format out "~S~%~S~%" (namestring (truename "build/words.lisp"))
-                  (namestring (truename "tools/spell.lisp"))))
-        (format out "~S~%" path)))))
+(let* ((all (remove-duplicates (sources "second-climacs-term")
+                               :test #'equal :from-end t))
+       (english (namestring
+                 (asdf:system-relative-pathname "spell" "english.lisp")))
+       (garbage-emitted nil))
+  (dolist (path all)
+    (cond ((search "/trivial-garbage" path)
+           ;; Flexichain only needs weak pointers on Miser.
+           (unless garbage-emitted
+             (format t "~S~%" (namestring (truename "tools/miser-garbage.lisp")))
+             (setf garbage-emitted t)))
+          ((equal path english)
+           ;; Replace the library's dictionary-loading entry point with the
+           ;; packed dictionary and wrapper shipped by this demo.
+           (format t "~S~%~S~%~S~%"
+                   (namestring (truename "build/words.lisp"))
+                   (namestring (truename "tools/spell.lisp"))
+                   (namestring (truename "tools/spell-english.lisp"))))
+          (t
+           (format t "~S~%" path)))))

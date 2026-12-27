@@ -1,17 +1,42 @@
+diff --git a/code/copying.lisp b/code/copying.lisp
+index c42bb40..45ac88e 100644
+--- a/code/copying.lisp
++++ b/code/copying.lisp
+@@ -56,7 +56,7 @@
+             :documentation
+             "The insertion stack entry into which recorded items are stored.")))
+ 
+-(defmethod clone-cursor ((cursor recording-cursor) &rest args &key)
++(defmethod clone-cursor ((cursor recording-cursor) &rest args)
+   (apply #'clone-cursor (target cursor) args))
+ 
+ (defmethod clone-initargs append ((cursor recording-cursor))
+diff --git a/code/protocol.lisp b/code/protocol.lisp
+index 054c031..62c2e9a 100644
 --- a/code/protocol.lisp
 +++ b/code/protocol.lisp
-@@ -21 +21 @@
--(defgeneric clone-cursor (cursor &rest initargs &key class &allow-other-keys)
-+(defgeneric clone-cursor (cursor &rest initargs &key &allow-other-keys)
+@@ -23,7 +23,7 @@
+     (let ((initargs (append (a:remove-from-plist initargs :class :attach)
+                             (clone-initargs cursor))))
+       (apply #'make-instance class initargs)))
+-  (:method :around ((cursor b:cursor) &key (attach t) line index)
++  (:method :around ((cursor b:cursor) &rest initargs &key (attach t) line index &allow-other-keys)
+     (let ((new-cursor (call-next-method)))
+       (when attach
+         (let ((line  (or line  (b:line cursor)))
+diff --git a/code/search/operations.lisp b/code/search/operations.lisp
+index 55c947f..1974a7b 100644
 --- a/code/search/operations.lisp
 +++ b/code/search/operations.lisp
-@@ -134,4 +134,3 @@
+@@ -137,14 +137,13 @@
+                              (error ',condition :site target))))))
+ 
                  (defmethod e:perform ((target e:site) (operation (eql ',name))
 -                                      &rest args &key wrap-around)
 -                  (declare (ignore wrap-around))
 +                                      &rest args)
                    (apply (function ,name) target args))
-@@ -139,5 +138,5 @@
+ 
                  (defmethod e:perform :after ((target    c:buffer)
                                               (operation (eql ',name))
 -                                             &key wrap-around)
@@ -19,3 +44,5 @@
 +                                             &rest args)
 +                  (declare (ignore args))
                    (update-buffer-for-search-state target)))))
+   (define next-match
+     next     (aref matches 0)                     no-next-match-error)

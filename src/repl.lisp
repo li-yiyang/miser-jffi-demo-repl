@@ -1,157 +1,79 @@
+;;;; repl.lisp --- Event-driven REPL with a configurable readline function.
+
 (defpackage #:repl
   (:use #:cl)
   (:export
-   #:main
-   #:start)
+   #:start
+   #:handle-input-string
+   #:handle-resize
+   #:suspend-prompt
+   #:resume-prompt
+   #:set-input-handler
+   #:set-resize-handler
+   #:*readline-function*
+   #:prompt-string
+   #:evaluate-line)
   (:documentation
-   "Event-driven browser REPL for the Miser Wasm example.
+   "Event-driven REPL for the Miser Wasm example.
 
-It follows the design of MISER-INTERNAL/KERNEL/REPL (package prompts, the *,
-**, ***, +, ++, +++, /, //, ///, and - history variables, and EVAL-AND-PRINT),
-but replaces blocking input with Xterm's ON-DATA callback and uses MISER-TERM
-for Unicode terminal cell widths. All output goes through a Gray stream backed
-by the browser terminal."))
+The REPL does not know about TTYs or JavaScript. The browser layer supplies
+one writer function, and line input is delegated to *READLINE-FUNCTION*:
+a function of PROMPT, WRITE and CONTINUATION that returns an input handler.
+The handler accepts xterm.js data strings and calls CONTINUATION with the
+submitted line. The default readline only supports input, backspace/delete
+and Enter; it intentionally has no cursor movement or line history."))
 
 (in-package #:repl)
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (require "miser-term")
-  (require "miser-gray")
-  (require "jffi"))
+;;;; Terminal-independent output
 
-;;;; Terminal state
-
-(defparameter *escape* (string (code-char 27)))
-
-(defvar *terminal* nil
-  "The JavaScript miserTerminal object supplied by index.html.")
-
-(defvar *on-data* nil
-  "The Lisp-to-JavaScript callback registered for terminal input.")
-
-(defvar *on-resize* nil
-  "The Lisp-to-JavaScript callback registered for terminal resize events.")
-
-(defvar *line* (make-array 32 :element-type 'character :fill-pointer 0 :adjustable t)
-  "The line being edited.")
-
-(defvar *cursor* 0
-  "The editing cursor, an index into *LINE*.")
-
-(defvar *history* '()
-  "The lines submitted so far, newest first.")
-
-(defvar *history-position* nil
-  "The index of the history entry shown in *LINE*, or NIL while editing a new line.")
-
-(defvar *saved-line* ""
-  "The line saved when moving into the history.")
-
-(defvar *escape-state* 0
-  "Terminal escape parser state: 0 normal, 1 ESC, 2 CSI, 3 SS3.")
-
-(defvar *escape-buffer* (make-array 16 :element-type 'character :fill-pointer 0 :adjustable t)
-  "The parameters of a control sequence being read.")
-
-(defvar *current-package* (find-package "CL-USER")
-  "The package used by the next form. JFFI callbacks have no dynamic bindings.")
-
-;;;; ED is a separate tape. The entry remains installed while the input
-;;;; handler is only active when an editor view is attached to the terminal.
-
-(defvar *ed-entry* nil)
-(defvar *editor* nil)
-(defvar *definitions* (make-hash-table :test 'eq))
-
-(defun enter-editor (&optional (target nil supplied-p))
-  (unless *ed-entry*
-    (load "MISER:ED.TAPE" :verbose nil))
-  (if supplied-p (funcall *ed-entry* target) (funcall *ed-entry*))
-  (values))
-
-(miser-ext:with-unlocked-packages (:cl)
-  (setf (symbol-function 'cl:ed) #'enter-editor))
-
-;;;; Output stream backed by the browser terminal
-
-(defclass terminal-stream (miser-gray:fundamental-character-output-stream)
-  ((buffer :initform (make-string-output-stream) :reader output-buffer)
-   (column :initform 0 :accessor output-column)))
-
-(defun terminal-write (string)
-  "Write STRING to the browser terminal."
-  (j:call (j:oget *terminal* "write") string)
-  nil)
+(defvar *write-function* nil
+  "Function of one string that writes to the active terminal.")
 
 (defun emit (string)
   "Write STRING directly to the terminal and return it."
-  (terminal-write string)
+  (if *write-function*
+      (funcall *write-function* string)
+      (write-string string *standard-output*))
   string)
 
-(defun flush-terminal-stream (stream)
-  (let ((text (get-output-stream-string (output-buffer stream))))
-    (unless (zerop (length text))
-      (terminal-write text)))
-  nil)
+;;;; Input and prompt state
 
-(defmethod miser-gray:stream-write-char ((stream terminal-stream) character)
-  (write-char character (output-buffer stream))
-  (if (char= character #\Newline)
-      (progn
-        (setf (output-column stream) 0)
-        (flush-terminal-stream stream))
-      (setf (output-column stream)
-            (+ (output-column stream)
-               (miser-term:char-display-width character))))
-  character)
+(defvar *input-handler* nil
+  "Current handler for raw terminal input strings.")
 
-(defmethod miser-gray:stream-write-string ((stream terminal-stream) string
-                                           &optional (start 0) end)
-  (let ((end (or end (length string))))
-    (write-string string (output-buffer stream) :start start :end end)
-    (let ((newline (position #\Newline string :start start :end end :from-end t)))
-      (if newline
-          (progn
-            (setf (output-column stream)
-                  (miser-term:string-display-width string
-                                                   :start (1+ newline)
-                                                   :end end))
-            (flush-terminal-stream stream))
-          (setf (output-column stream)
-                (+ (output-column stream)
-                   (miser-term:string-display-width string
-                                                    :start start
-                                                    :end end)))))
-    string))
+(defvar *resize-handler* nil
+  "Current function called after a terminal resize.")
 
-(defmethod miser-gray:stream-line-column ((stream terminal-stream))
-  (output-column stream))
+(defvar *prompt-suspended-p* nil
+  "True while another interaction (such as the editor) owns the terminal.")
 
-(defmethod miser-gray:stream-finish-output ((stream terminal-stream))
-  (flush-terminal-stream stream))
-
-(defmethod miser-gray:stream-force-output ((stream terminal-stream))
-  (flush-terminal-stream stream))
-
-(defmethod miser-gray:stream-clear-output ((stream terminal-stream))
-  (get-output-stream-string (output-buffer stream))
-  (setf (output-column stream) 0)
-  nil)
-
-(defvar *output-stream* (make-instance 'terminal-stream)
-  "The Gray stream that writes to the browser terminal.")
-
-;;;; REPL history and evaluation, following src/kernel/repl.lisp
-
-(defun %package-prompt ()
-  "Return the shortest name of *CURRENT-PACKAGE*."
-  (let ((name (package-name *current-package*)))
-    (dolist (nickname (package-nicknames *current-package*) name)
-      (when (< (length nickname) (length name))
-        (setq name nickname)))))
+(defvar *current-package* (find-package "CL-USER")
+  "The package used by the next form.")
 
 (defun prompt-string ()
-  (format nil "~A> " (%package-prompt)))
+  "Return the prompt for *CURRENT-PACKAGE*."
+  (format nil "~A> " (let ((name (package-name *current-package*)))
+                       (dolist (nickname (package-nicknames *current-package*) name)
+                         (when (< (length nickname) (length name))
+                           (setq name nickname))))))
+
+(defun set-input-handler (function)
+  "Install FUNCTION as the handler for raw terminal input strings."
+  (setq *input-handler* function))
+
+(defun set-resize-handler (function)
+  "Install FUNCTION as the resize callback."
+  (setq *resize-handler* function))
+
+(defun suspend-prompt ()
+  "Stop the REPL from resuming its prompt after the current evaluation."
+  (setq *prompt-suspended-p* t
+        *input-handler* nil
+        *resize-handler* nil)
+  nil)
+
+;;;; REPL history and evaluation
 
 (defun %eval-and-print (form output print)
   "Evaluate FORM, update the REPL history variables, and print its values."
@@ -166,292 +88,191 @@ by the browser terminal."))
         (prin1 value output))
       (fresh-line output))))
 
-(defun defining-name (form)
-  (when (and (consp form)
-             (member (car form) '(defun defmacro defgeneric defclass defstruct
-                                  defvar defparameter defconstant deftype
-                                  define-condition define-symbol-macro)))
-    (let ((name (second form)))
-      (cond ((symbolp name) name)
-            ((eq (car form) 'defstruct) (car name))))))
-
 (defun evaluate-line (line)
-  "Print each form's values and return true if the entire submission succeeded."
-  (setq *package* *current-package*)
-  (let ((*standard-output* *output-stream*)
-        (*error-output* *output-stream*))
-    (unwind-protect
-         (handler-case
-             (let ((input (make-string-input-stream line))
-                   (end (list 'end)))
-               (loop
-                 (let* ((start (file-position input))
-                        (form (read input nil end)))
-                   (when (eq form end) (return t))
-                   (%eval-and-print form *standard-output* t)
-                   ;; EVAL has no source file. Retain the actual defining form,
-                   ;; including spelling and comments, not a printed function.
-                   (let ((name (defining-name form)))
-                     (when name
-                       (setf (gethash name *definitions*)
-                             (subseq line start (file-position input))))))))
-           (error (condition)
-             (fresh-line *output-stream*)
-             (format *output-stream* "; Error: ~A~%" condition)
-             nil))
-      (finish-output *output-stream*)
-      (setq *current-package* *package*))))
+  "Evaluate LINE, collect its output, and return true on success.
 
-;;;; Line editing
+When an interaction such as the editor suspends the prompt during evaluation,
+the collected REPL output is discarded so it cannot corrupt the other screen."
+  (let ((output (make-string-output-stream))
+        (succeeded t))
+    (let ((*package* *current-package*)
+          (*standard-output* output)
+          (*error-output* output))
+      (unwind-protect
+           (handler-case
+               (let ((input (make-string-input-stream line))
+                     (end (list 'end)))
+                 (loop
+                   (let ((form (read input nil end)))
+                     (when (eq form end) (return))
+                     (%eval-and-print form *standard-output* t))))
+             (error (condition)
+               (fresh-line *standard-output*)
+               (format *standard-output* "; Error: ~A~%" condition)
+               (setq succeeded nil)))
+        (setq *current-package* *package*)))
+    (unless *prompt-suspended-p*
+      (let ((text (get-output-stream-string output)))
+        (unless (zerop (length text))
+          (emit text))))
+    succeeded))
 
-(defun line-string ()
-  ;; COERCE may return the adjustable string itself, which resetting the
-  ;; fill pointer would change; keep an independent copy.
-  (copy-seq (coerce *line* 'string)))
+;;;; Minimal default readline
 
-(defun set-line (string)
-  (setf (fill-pointer *line*) 0)
-  (loop for character across string
-        do (vector-push-extend character *line*))
-  (setq *cursor* (length *line*)))
+(defun default-readline (prompt write continuation)
+  "Read one line without cursor movement or history.
 
-(defun draw-line ()
-  "Redraw the prompt and input, placing the cursor with terminal cell widths."
-  (let* ((prefix (prompt-string))
-         (text (line-string))
-         (suffix (subseq text *cursor*))
-         (width (miser-term:string-display-width suffix)))
-    (emit (concatenate 'string
-                       (string #\Return) prefix text *escape* "[K"
-                       (if (> width 0)
-                           (format nil "~A[~DD" *escape* width)
-                           "")))))
+PROMPT is printed with WRITE. The returned handler accepts raw terminal data
+strings. Enter calls CONTINUATION with the accumulated line. Backspace and
+the Delete key remove the last character; escape sequences for cursor keys
+and history are ignored."
+  (let ((line (make-array 16 :element-type 'character
+                             :fill-pointer 0 :adjustable t))
+        (escape-state 0)
+        (parameters (make-array 8 :element-type 'character
+                                  :fill-pointer 0 :adjustable t)))
+    (labels ((line-string ()
+               (copy-seq (coerce line 'string)))
+             (redraw ()
+               (funcall write
+                        (concatenate 'string
+                                     (string #\Return)
+                                     prompt
+                                     (line-string)
+                                     (string #\Escape) "[K")))
+             (delete-last ()
+               (when (plusp (length line))
+                 (decf (fill-pointer line))
+                 (redraw)))
+             (submit ()
+               (let ((text (line-string)))
+                 (funcall write
+                          (coerce (list #\Return #\Newline) 'string))
+                 (funcall continuation text)))
+             (process (data)
+               (loop for index from 0 below (length data)
+                     for character = (char data index)
+                     for code = (char-code character)
+                     do (case escape-state
+                          (0
+                           (cond
+                             ((= code 27)
+                              (setq escape-state 1))
+                             ((or (= code 13) (= code 10))
+                              (submit)
+                              (return))
+                             ((or (= code 8) (= code 127))
+                              (delete-last))
+                             ((= code 3)
+                              (setf (fill-pointer line) 0)
+                              (redraw))
+                             ((or (< code 32) (= code 127))
+                              nil)
+                             (t
+                              (vector-push-extend character line)
+                              (redraw))))
+                          (1
+                           (setq escape-state
+                                 (cond ((= code 91) 2)
+                                       ((= code 79) 3)
+                                       ((= code 27) 1)
+                                       (t 0))))
+                          (2
+                           (cond
+                             ((<= 64 code 126)
+                              (let ((final character)
+                                    (parameter (copy-seq (coerce parameters 'string))))
+                                (setf escape-state 0
+                                      (fill-pointer parameters) 0)
+                                (when (and (char= final #\~)
+                                           (string= parameter "3"))
+                                  (delete-last))))
+                             ((and (< (fill-pointer parameters) 8)
+                                   (or (<= 48 code 57) (= code 59)))
+                              (vector-push-extend character parameters))))
+                          (3
+                           (setq escape-state 0))))))
+      (setf escape-state 0
+            (fill-pointer parameters) 0)
+      (setq *resize-handler* #'redraw)
+      (redraw)
+      (lambda (data)
+        (process data)))))
+
+(defvar *readline-function* #'default-readline
+  "Configurable readline function.
+
+It is called as (FUNCALL *READLINE-FUNCTION* PROMPT WRITE CONTINUATION) and
+must return a function accepting raw terminal input strings. When a line is
+complete it calls CONTINUATION with the line string.")
+
+;;;; REPL loop and terminal callbacks
+
+(defun begin-readline ()
+  (setq *prompt-suspended-p* nil
+        *input-handler* nil
+        *resize-handler* nil)
+  (setq *input-handler*
+        (funcall *readline-function*
+                 (prompt-string)
+                 #'emit
+                 (lambda (line)
+                   (submit-line line)))))
+
+(defun submit-line (line)
+  (setq *input-handler* nil
+        *resize-handler* nil)
+  (evaluate-line line)
+  (unless *prompt-suspended-p*
+    (begin-readline)))
 
 (defun resume-prompt ()
-  (when (and *terminal* (not *editor*)) (draw-line)))
+  "Return control to the REPL prompt."
+  (setq *prompt-suspended-p* nil)
+  (begin-readline))
 
-(defun insert-character (character)
-  (let ((length (length *line*)))
-    (vector-push-extend #\Space *line*)
-    (loop for index from length downto (1+ *cursor*)
-          do (setf (aref *line* index) (aref *line* (1- index))))
-    (setf (aref *line* *cursor*) character)
-    (incf *cursor*)))
-
-(defun delete-character-at ()
-  (let ((length (length *line*)))
-    (when (< *cursor* length)
-      (loop for index from *cursor* below (1- length)
-            do (setf (aref *line* index) (aref *line* (1+ index))))
-      (setf (fill-pointer *line*) (1- length)))))
-
-(defun delete-character-before ()
-  (when (> *cursor* 0)
-    (decf *cursor*)
-    (delete-character-at)))
-
-(defun move-history (delta)
-  (let* ((count (length *history*))
-         (next (cond (*history-position*
-                      (+ *history-position* delta))
-                     ((< delta 0) 0)
-                     (t nil))))
-    (when (and next (< next 0))
-      (setq next 0))
-    (when (and next (>= next count))
-      (setq next nil))
-    (cond ((null next)
-           (when *history-position*
-             (setq *history-position* nil)
-             (set-line *saved-line*)))
-          (t
-           (unless *history-position*
-             (setq *saved-line* (line-string)))
-           (setq *history-position* next)
-           (set-line (nth next *history*))))))
-
-(defun remember (line)
-  (unless (or (zerop (length line))
-              (and *history* (string= line (first *history*))))
-    (push line *history*)))
-
-;;;; Escape sequence handling
-
-(defun parse-csi-parameters (&optional (start 0))
-  (let ((text (coerce *escape-buffer* 'string))
-        (parameters '()))
-    (loop for index from start to (length text)
-          when (or (= index (length text))
-                   (char= (char text index) #\;))
-            do (let ((piece (subseq text start index)))
-                 (push (if (> (length piece) 0)
-                           (parse-integer piece)
-                           0)
-                       parameters))
-               (setq start (1+ index)))
-    (nreverse parameters)))
-
-(defun handle-csi (parameters final)
-  (when *editor* (return-from handle-csi (funcall *editor* :csi final parameters)))
-  (let ((first-parameter (first parameters)))
-    (cond ((char= final #\A) (move-history -1) (draw-line))
-          ((char= final #\B) (move-history 1) (draw-line))
-          ((char= final #\C)
-           (when (< *cursor* (length *line*)) (incf *cursor*))
-           (draw-line))
-          ((char= final #\D)
-           (when (> *cursor* 0) (setf *cursor* (1- *cursor*)))
-           (draw-line))
-          ((char= final #\H)
-           (setq *cursor* 0)
-           (draw-line))
-          ((char= final #\F)
-           (setq *cursor* (length *line*))
-           (draw-line))
-          ((char= final #\~)
-           (cond ((member first-parameter '(1 7))
-                  (setq *cursor* 0)
-                  (draw-line))
-                 ((member first-parameter '(4 8))
-                  (setq *cursor* (length *line*))
-                  (draw-line))
-                 ((eql first-parameter 3)
-                  (delete-character-at)
-                  (draw-line))
-                 (t nil)))
-          (t nil))))
-
-(defun clear-screen ()
-  (emit (concatenate 'string *escape* "[2J" *escape* "[H" *escape* "[?25h")))
-
-(defun redraw-after-resize ()
-  (clear-screen)
-  (draw-line))
-
-(defun finish-line ()
-  (let ((line (line-string)))
-    (remember line)
-    (setf (fill-pointer *line*) 0)
-    (setq *cursor* 0
-          *history-position* nil
-          *saved-line* "")
-    (emit (coerce (list #\Return #\Newline) 'string))
-    (when (> (length line) 0)
-      (evaluate-line line))
-    (unless *editor* (emit (prompt-string)))))
-
-(defun process-character (character)
-  "Handle one decoded CHARACTER and update the escape parser state."
-  (let ((code (char-code character)))
-    (case *escape-state*
-      (0
-       (cond ((= code 27)
-              (setq *escape-state* 1))
-             (*editor* (funcall *editor* :key character))
-             ((or (= code 13) (= code 10))
-              (finish-line))
-             ((or (= code 127) (= code 8))
-              (delete-character-before)
-              (draw-line))
-             ((= code 3)
-              (emit (concatenate 'string "^C" (string #\Return) (string #\Newline)))
-              (setf (fill-pointer *line*) 0)
-              (setq *cursor* 0 *history-position* nil *saved-line* "")
-              (emit (prompt-string)))
-             ((= code 4)
-              (when (plusp (length *line*))
-                (delete-character-at)
-                (draw-line)))
-             ((= code 12)
-              (clear-screen)
-              (draw-line))
-             ((or (< code 32) (= code 127))
-              nil)
-             (t
-              (insert-character character)
-              (draw-line))))
-      (1
-       (cond ((= code (char-code #\[))
-              (setf (fill-pointer *escape-buffer*) 0)
-              (setq *escape-state* 2))
-             ((= code (char-code #\O))
-              (setq *escape-state* 3))
-             (t
-              (setq *escape-state* 0)
-              (when *editor* (funcall *editor* :meta character)))))
-      (2
-       (if (char<= #\@ character #\~)
-           (progn
-             (setq *escape-state* 0)
-             ;; SGR mouse: CSI < button ; column ; row M (lowercase m releases).
-             (if (and (plusp (length *escape-buffer*)) (char= (char *escape-buffer* 0) #\<))
-                 (when (and *editor* (char= character #\M))
-                   (funcall *editor* :mouse nil (parse-csi-parameters 1)))
-                 (handle-csi (parse-csi-parameters) (char-upcase character))))
-           (progn
-             (when (or (char<= #\0 character #\9)
-                       (char= character #\;)
-                       (and (zerop (length *escape-buffer*)) (char= character #\<)))
-               (vector-push-extend character *escape-buffer*))
-             (setq *escape-state* 2))))
-      (3
-       (setq *escape-state* 0)
-       (handle-csi nil (char-upcase character)))
-      (otherwise
-       (setq *escape-state* 0)))
-    nil))
-
-(defun handle-input-string (data &optional ignored)
-  "Process a JavaScript string delivered by Xterm's ON-DATA event.
-Xterm's EventEmitter always supplies a second, undefined argument."
-  (declare (ignore ignored))
+(defun handle-input-string (data)
+  "Deliver raw terminal input DATA to the current handler."
   (handler-case
-      (progn
-        (loop for character across data do (process-character character))
-        (when *editor* (funcall *editor* :draw)))
+      (when *input-handler*
+        (funcall *input-handler* data))
     (error (condition)
-      (setq *escape-state* 0)
-      (when *editor*
-        (return-from handle-input-string (funcall *editor* :error condition)))
-      (emit (format nil "~C~C; Input error: ~A~C~C"
-                    #\Return #\Newline condition #\Return #\Newline))
-      (setf (fill-pointer *line*) 0)
-      (setq *cursor* 0 *escape-state* 0)
-      (emit (prompt-string))))
+      (unless *prompt-suspended-p*
+        (emit (format nil "~&; Input error: ~A~%" condition))
+        (begin-readline))))
   nil)
 
-(defun handle-resize (event &optional ignored)
-  "Redraw the prompt and current input after a terminal resize."
-  (declare (ignore event ignored))
-  (handler-case (if *editor* (funcall *editor* :draw) (redraw-after-resize))
-    (error (condition)
-      (emit (format nil "~C~C; Resize error: ~A~%" #\Return #\Newline condition))))
+(defun handle-resize ()
+  "Notify the current interaction that the terminal was resized."
+  (when *resize-handler*
+    (handler-case (funcall *resize-handler*)
+      (error (condition)
+        (emit (format nil "~&; Resize error: ~A~%" condition)))))
   nil)
 
-;;;; Entry point
-
-(defun main ()
-  "Attach the REPL to the xterm terminal supplied by index.html."
-  (setq *terminal* #j:miserTerminal)
-  (when (or (eq *terminal* j:+undefined+) (eq *terminal* j:+null+))
-    (error "index.html did not define globalThis.miserTerminal."))
-  (setq *line* (make-array 32 :element-type 'character :fill-pointer 0 :adjustable t)
-        *cursor* 0
-        *history* '()
-        *history-position* nil
-        *saved-line* ""
-        *escape-state* 0
-        *output-stream* (make-instance 'terminal-stream)
-        *current-package* (or (find-package "CL-USER") *package*))
-  (setq *on-data* (j:callback #'handle-input-string)
-        *on-resize* (j:callback #'handle-resize))
-  (j:call (j:oget *terminal* "onData") *on-data*)
-  (j:call (j:oget *terminal* "onResize") *on-resize*)
-  (j:call (j:oget *terminal* "focus"))
-  (clear-screen)
-  (draw-line)
+(defun start (&key write-function)
+  "Start a REPL session using WRITE-FUNCTION for terminal output."
+  (setq *write-function* write-function
+        *current-package* (or (find-package "CL-USER") *package*)
+        *prompt-suspended-p* nil
+        *input-handler* nil
+        *resize-handler* nil)
+  (begin-readline)
   nil)
 
-(defun start ()
-  "Alias for MAIN."
-  (main))
+;;;; ED entry point
+
+(defvar *ed-entry* nil
+  "Editor entry point installed by ED.TAPE.")
+
+(defun enter-editor (&optional target)
+  "Load the editor on first use and open or resume it.
+TARGET is a file designator, a symbol to locate through Miser, or NIL to
+resume the current editor session."
+  (unless *ed-entry*
+    (require "miser-term")
+    (load "MISER:ED.TAPE" :verbose nil))
+  (funcall *ed-entry* target))
+
+(miser-ext:with-unlocked-packages (:cl)
+  (setf (symbol-function 'cl:ed) #'enter-editor))
